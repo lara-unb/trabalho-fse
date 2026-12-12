@@ -1,3 +1,13 @@
+/**
+ * @file oled.c
+ * @brief Driver de display OLED SSD1306 de 128x64 pixels por I2C no ESP-IDF, com tela de status e rosto.
+ *
+ * Desenha em um framebuffer de 1024 bytes (páginas de 8 linhas de pixels) e envia ao display
+ * somente quando o conteúdo muda, comparando com uma cópia do último quadro enviado. Uma task
+ * FreeRTOS atualiza o display a cada 50 ms, usando o estado compartilhado protegido por mutex:
+ * um rosto (feliz, triste ou neutro) à direita e até quatro linhas de texto à esquerda.
+ */
+
 #include "oled.h"
 
 #include "driver/i2c_master.h"
@@ -20,6 +30,17 @@ static const char *TAG = "oled";
 // =============================================================================
 static i2c_master_dev_handle_t s_dev = NULL;
 
+/**
+ * @brief Envia uma sequência de comandos ao SSD1306.
+ *
+ * Prefixa os comandos com o byte de controle 0x00 (stream de comandos) e transmite tudo em
+ * uma única operação I2C, com timeout de 100 ms. O resultado de i2c_master_transmit não é
+ * verificado.
+ *
+ * @param cmds Vetor com os bytes de comando.
+ * @param n    Quantidade de bytes em cmds. Deve caber no buffer local de 40 bytes, sem o
+ *             byte de controle.
+ */
 static void ssd_cmds(const uint8_t *cmds, size_t n)
 {
     uint8_t buf[40];
@@ -34,8 +55,20 @@ static void ssd_cmds(const uint8_t *cmds, size_t n)
 static uint8_t s_fb[FB_SIZE];     // quadro sendo desenhado
 static uint8_t s_shadow[FB_SIZE]; // ultimo quadro enviado (para flush so no diff)
 
+/**
+ * @brief Apaga o framebuffer, deixando todos os pixels desligados.
+ */
 static void fb_clear(void) { memset(s_fb, 0, FB_SIZE); }
 
+/**
+ * @brief Liga um pixel no framebuffer.
+ *
+ * Coordenadas fora da área de 128x64 são ignoradas. O byte é calculado como
+ * (y / 8) * W + x, com o bit (y mod 8) ligado.
+ *
+ * @param x Coluna, de 0 a 127.
+ * @param y Linha, de 0 a 63.
+ */
 static inline void px(int x, int y)
 {
     if (x < 0 || x >= W || y < 0 || y >= H)
@@ -43,6 +76,14 @@ static inline void px(int x, int y)
     s_fb[(y >> 3) * W + x] |= (1 << (y & 7));
 }
 
+/**
+ * @brief Desenha uma linha entre dois pontos com o algoritmo de Bresenham.
+ *
+ * @param x0 Coluna inicial.
+ * @param y0 Linha inicial.
+ * @param x1 Coluna final.
+ * @param y1 Linha final.
+ */
 static void line(int x0, int y0, int x1, int y1)
 {
     int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
@@ -69,6 +110,18 @@ static void line(int x0, int y0, int x1, int y1)
 
 // Boca vertical: eixo percorre Y, a curva "abre" em X.
 // dir = +1 abre pra direita (feliz), -1 abre pra esquerda (triste)
+/**
+ * @brief Desenha a boca curva do rosto, com a abertura voltada para um dos lados.
+ *
+ * Cada linha da curva é uma parábola de amplitude amp: no centro (yc) a boca está na
+ * posição xb + dir * amp, e nas pontas, em xb. A espessura é de 2 pixels.
+ *
+ * @param xb    Coluna de referência (as pontas da curva).
+ * @param yc    Linha central da boca.
+ * @param halfh Metade da altura da boca, em pixels.
+ * @param amp   Profundidade da curva, em pixels.
+ * @param dir   +1 abre para a direita (feliz); -1 abre para a esquerda (triste).
+ */
 static void mouth_curve_v(int xb, int yc, int halfh, int amp, int dir)
 {
     for (int dy = -halfh; dy <= halfh; dy++)
@@ -81,6 +134,13 @@ static void mouth_curve_v(int xb, int yc, int halfh, int amp, int dir)
 }
 
 // Boca neutra: barra reta na vertical " | "
+/**
+ * @brief Desenha a boca neutra: uma barra vertical de 2 pixels de espessura.
+ *
+ * @param xb    Coluna da barra.
+ * @param yc    Linha central da barra.
+ * @param halfh Metade da altura da barra, em pixels.
+ */
 static void mouth_bar_v(int xb, int yc, int halfh)
 {
     line(xb, yc - halfh, xb, yc + halfh);
@@ -131,6 +191,16 @@ static const uint8_t FONT_ALPHA[26][5] = {
     {0x61, 0x51, 0x49, 0x45, 0x43},
 };
 
+/**
+ * @brief Obtém as 5 colunas de pixels do caractere na fonte 5x7.
+ *
+ * Converte minúsculas para maiúsculas. Dígitos, letras A a Z e os símbolos `:`, `-`, `.`,
+ * `/`, `%` e `!` têm glifo próprio. Qualquer outro caractere vira espaço (5 colunas em
+ * zero).
+ *
+ * @param c   Caractere a converter.
+ * @param out Vetor de 5 bytes que recebe as colunas do glifo.
+ */
 static void glyph(char c, uint8_t out[5])
 {
     if (c >= 'a' && c <= 'z')
@@ -179,6 +249,19 @@ static void glyph(char c, uint8_t out[5])
 
 // max_x: limite direito (exclusivo) ate onde o texto pode desenhar --
 // usado para o texto nao invadir a area da boca.
+/**
+ * @brief Escreve uma string em uma página do framebuffer, com um espaço de 1 coluna entre
+ * caracteres.
+ *
+ * Cada caractere ocupa 6 colunas (5 do glifo e 1 de espaço). Os caracteres são gravados
+ * sobre o conteúdo existente da página e param antes de ultrapassar max_x. O texto restante
+ * é cortado sem aviso.
+ *
+ * @param x    Coluna inicial.
+ * @param page Página (linha de texto) de 0 a 7.
+ * @param s    String terminada em zero. Se for NULL, nada é desenhado.
+ * @param max_x Limite direito exclusivo, em colunas.
+ */
 static void draw_text(int x, int page, const char *s, int max_x)
 {
     if (!s)
@@ -203,6 +286,16 @@ static void draw_text(int x, int page, const char *s, int max_x)
 #define MOUTH_AMP 12
 #define INFO_MAXX (MOUTH_X - MOUTH_AMP - 6) // area do texto termina antes da boca
 
+/**
+ * @brief Monta o quadro principal: rosto à direita e até quatro linhas de texto à esquerda.
+ *
+ * Apaga o framebuffer, desenha a boca de acordo com mouth (curva voltada para a direita,
+ * curva voltada para a esquerda ou barra neutra) e escreve as linhas nas páginas de 0 a 3,
+ * limitadas por INFO_MAXX.
+ *
+ * @param mouth Expressão do rosto (FACE_HAPPY, FACE_SAD ou outra, que vira a barra neutra).
+ * @param lines Quatro linhas de até 21 caracteres cada.
+ */
 static void render_main(oled_face_t mouth, const char lines[4][22])
 {
     fb_clear();
@@ -241,6 +334,13 @@ static char s_lines[4][22];
 // =============================================================================
 // Flush: envia o framebuffer so quando muda.
 // =============================================================================
+/**
+ * @brief Envia o framebuffer ao display, somente se ele difere do último quadro enviado.
+ *
+ * Compara s_fb com s_shadow. Se forem diferentes, define a janela de endereço (colunas
+ * 0 a 127, páginas 0 a 7) e transmite os 1024 bytes de dados com o byte de controle 0x40.
+ * Depois copia s_fb para s_shadow. Os resultados de transmissão não são verificados.
+ */
 static void flush_if_changed(void)
 {
     if (memcmp(s_fb, s_shadow, FB_SIZE) == 0)
@@ -261,6 +361,14 @@ static void flush_if_changed(void)
 // =============================================================================
 // Task de renderizacao
 // =============================================================================
+/**
+ * @brief Task FreeRTOS que renderiza e envia o display a cada 50 ms.
+ *
+ * Copia o estado compartilhado sob o mutex, desenha o quadro principal ou uma tela em
+ * branco e chama flush_if_changed(). A task tem prioridade 3 e pilha de 4096 bytes.
+ *
+ * @param arg Não utilizado.
+ */
 static void oled_task(void *arg)
 {
     const TickType_t tick = pdMS_TO_TICKS(50);
@@ -290,6 +398,16 @@ static void oled_task(void *arg)
 // =============================================================================
 // Inicializacao do SSD1306
 // =============================================================================
+/**
+ * @brief Envia a sequência de inicialização ao SSD1306 e liga o display.
+ *
+ * Configura modo de endereçamento horizontal, mapeamento de segmentos e COM, multiplex
+ * 1/64, oscilador, pré-carga, VCOM, contraste (0x7F) e bomba de carga, e termina com
+ * display ligado (0xAF). A função sempre retorna ESP_OK, porque a falha de transmissão não
+ * é detectada.
+ *
+ * @return ESP_OK sempre.
+ */
 static esp_err_t ssd1306_init_seq(void)
 {
     static const uint8_t init[] = {
@@ -326,6 +444,18 @@ static esp_err_t ssd1306_init_seq(void)
     return ESP_OK;
 }
 
+/**
+ * @brief Inicializa o barramento I2C, o display OLED e a task de renderização.
+ *
+ * Cria o barramento I2C 0 com pull-ups internos e registra o dispositivo no endereço
+ * OLED_I2C_ADDR, a 400 kHz. Envia a sequência de inicialização, zera o framebuffer e marca
+ * o cache para forçar o primeiro envio. Em seguida cria o mutex e inicia a task "oled"
+ * (prioridade 3, pilha de 4096). Deve ser chamada antes das outras funções deste módulo.
+ *
+ * @return ESP_OK em sucesso; o erro de i2c_new_master_bus ou i2c_master_bus_add_device se
+ *         o barramento ou o dispositivo falharem; ESP_ERR_NO_MEM se o mutex não puder ser
+ *         criado; ESP_FAIL se a task não puder ser criada.
+ */
 esp_err_t oled_init(void)
 {
     i2c_master_bus_handle_t bus = NULL;
@@ -378,6 +508,19 @@ esp_err_t oled_init(void)
 // =============================================================================
 // API publica
 // =============================================================================
+/**
+ * @brief Mostra a tela principal com o rosto e até quatro linhas de texto.
+ *
+ * Substitui a tela atual (inclusive a tela em branco) pela tela principal. Cada linha é
+ * copiada com no máximo 21 caracteres. Um ponteiro NULL apaga a linha correspondente. A
+ * atualização do display acontece na próxima iteração da task.
+ *
+ * @param mouth Expressão do rosto (FACE_HAPPY, FACE_SAD ou FACE_NEUTRAL).
+ * @param l1    Texto da linha 1 (página 0), ou NULL.
+ * @param l2    Texto da linha 2 (página 1), ou NULL.
+ * @param l3    Texto da linha 3 (página 2), ou NULL.
+ * @param l4    Texto da linha 4 (página 3), ou NULL.
+ */
 void oled_show_status(oled_face_t mouth, const char *l1, const char *l2,
                       const char *l3, const char *l4)
 {
@@ -400,6 +543,12 @@ void oled_show_status(oled_face_t mouth, const char *l1, const char *l2,
     xSemaphoreGive(s_lock);
 }
 
+/**
+ * @brief Apaga a tela, deixando o display em branco.
+ *
+ * O conteúdo das linhas é preservado. A próxima chamada a oled_show_status() volta a mostrar
+ * a tela principal. A atualização do display acontece na próxima iteração da task.
+ */
 void oled_clear_screen(void)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
