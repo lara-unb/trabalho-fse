@@ -1,3 +1,15 @@
+/**
+ * @file web.c
+ * @brief Servidor web e ponto de acesso Wi-Fi da viatura no ESP-IDF, com dashboard e API de comandos.
+ *
+ * Cria um ponto de acesso Wi-Fi (SoftAP) com SSID e senha de WEB_WIFI_SSID e WEB_WIFI_PASS
+ * (WPA2 se a senha tiver 8 caracteres ou mais, aberto caso contrário) e um servidor HTTP com
+ * três rotas: "/" entrega o dashboard HTML, "/cmd?a=<comando>" recebe comandos e repassa ao
+ * callback registrado, e "/status" devolve a telemetria em JSON. O dashboard mostra a
+ * distância, as batidas, o estado, a câmera (CAM_STREAM_URL) e os controles de movimento,
+ * disparo, buzina, debug e rota automática. O estado de telemetria é protegido por mutex.
+ */
+
 #include "web.h"
 #define CAM_STREAM_URL "http://192.168.4.50:81/stream"
 #include "esp_wifi.h"
@@ -135,12 +147,29 @@ static struct
 // =============================================================================
 // Handlers HTTP
 // =============================================================================
+/**
+ * @brief Handler de "/": envia o dashboard HTML.
+ *
+ * @param req Requisição HTTP recebida.
+ * @return ESP_OK se a resposta foi enviada; erro do httpd em caso de falha.
+ */
 static esp_err_t root_handler(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/html");
     return httpd_resp_send(req, PAGE, HTTPD_RESP_USE_STRLEN);
 }
 
+/**
+ * @brief Handler de "/cmd": traduz o parâmetro "a" em um web_cmd_t e chama o callback.
+ *
+ * Aceita fwd, back, left, right, stop, shoot, horn, debug_on, debug_off, auto_on e
+ * auto_off. Se o parâmetro estiver ausente ou for desconhecido, responde "bad" e não chama
+ * o callback. Caso contrário, chama o callback registrado (fora do mutex) e responde "ok".
+ * A resposta sempre tem Cache-Control: no-store.
+ *
+ * @param req Requisição HTTP com a query string (por exemplo, ?a=fwd).
+ * @return ESP_OK após enviar a resposta.
+ */
 static esp_err_t cmd_handler(httpd_req_t *req)
 {
     char query[40], val[16];
@@ -191,6 +220,15 @@ static esp_err_t cmd_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+/**
+ * @brief Handler de "/status": devolve a telemetria atual em JSON.
+ *
+ * Copia a telemetria sob o mutex e monta o JSON com as chaves dist, col, alive, debug, auto
+ * e mode. A distância sai sem casas decimais; -1 indica sem leitura.
+ *
+ * @param req Requisição HTTP recebida.
+ * @return ESP_OK após enviar a resposta em application/json.
+ */
 static esp_err_t status_handler(httpd_req_t *req)
 {
     char buf[192];
@@ -214,6 +252,14 @@ static esp_err_t status_handler(httpd_req_t *req)
     return httpd_resp_sendstr(req, buf);
 }
 
+/**
+ * @brief Inicia o servidor HTTP e registra as rotas "/", "/cmd" e "/status".
+ *
+ * Usa a configuração padrão com lru_purge_enable ligado, para liberar conexões antigas
+ * quando o limite de sockets é atingido.
+ *
+ * @return Handle do servidor, ou NULL se o httpd não puder ser iniciado.
+ */
 static httpd_handle_t start_webserver(void)
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
@@ -237,6 +283,13 @@ static httpd_handle_t start_webserver(void)
 // =============================================================================
 // Wi-Fi SoftAP
 // =============================================================================
+/**
+ * @brief Configura e inicia o ponto de acesso Wi-Fi (SoftAP).
+ *
+ * Cria a interface AP padrão, inicializa o Wi-Fi e aplica SSID WEB_WIFI_SSID no canal 1,
+ * com até 4 conexões. Usa WPA2-PSK se WEB_WIFI_PASS tiver 8 caracteres ou mais; caso
+ * contrário, a rede fica aberta. Qualquer falha aborta via ESP_ERROR_CHECK.
+ */
 static void wifi_init_softap(void)
 {
     esp_netif_create_default_wifi_ap();
@@ -261,6 +314,17 @@ static void wifi_init_softap(void)
 // =============================================================================
 // API publica
 // =============================================================================
+/**
+ * @brief Inicializa NVS, rede, o ponto de acesso Wi-Fi e o servidor web.
+ *
+ * Inicializa a NVS (apagando-a se estiver sem páginas livres ou com versão nova), a pilha
+ * de rede e o laço de eventos padrão, cria o mutex, inicia o SoftAP e o servidor HTTP.
+ * Deve ser chamada antes das outras funções deste módulo.
+ *
+ * @return ESP_OK em sucesso; ESP_ERR_NO_MEM se o mutex não puder ser criado; ESP_FAIL se o
+ *         servidor HTTP não puder ser iniciado. Falhas de NVS, rede e Wi-Fi abortam via
+ *         ESP_ERROR_CHECK.
+ */
 esp_err_t web_init(void)
 {
     esp_err_t e = nvs_flash_init();
@@ -288,6 +352,13 @@ esp_err_t web_init(void)
     return ESP_OK;
 }
 
+/**
+ * @brief Registra a função chamada a cada comando recebido em "/cmd".
+ *
+ * O callback roda na task do servidor HTTP. Passe NULL para removê-lo.
+ *
+ * @param cb Função do tipo web_cmd_cb_t, que recebe o comando, ou NULL.
+ */
 void web_set_command_callback(web_cmd_cb_t cb)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -295,6 +366,14 @@ void web_set_command_callback(web_cmd_cb_t cb)
     xSemaphoreGive(s_lock);
 }
 
+/**
+ * @brief Atualiza a telemetria exibida em "/status" e no dashboard.
+ *
+ * Copia os campos de t para o estado protegido por mutex. O texto de mode é truncado para
+ * caber em 15 caracteres mais o terminador. Se t for NULL, não faz nada.
+ *
+ * @param t Telemetria a publicar.
+ */
 void web_update_telemetry(const web_telemetry_t *t)
 {
     if (!t)
