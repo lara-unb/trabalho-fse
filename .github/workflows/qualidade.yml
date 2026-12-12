@@ -1,0 +1,19 @@
+name: Qualidade LARA
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  # Repositório sentinela: roda sozinho todo dia 2 para descobrir cedo se algo de fora quebrou a verificação.
+  # Nos projetos criados a partir deste modelo, esta linha pode ficar; o custo é uma execução por mês.
+  schedule:
+    - cron: "0 12 2 * *"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  lara:
+    uses: lara-unb/.github/.github/workflows/qualidade.yml@main

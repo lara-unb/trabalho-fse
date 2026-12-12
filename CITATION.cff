@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: Se usar este software, cite-o como abaixo.
+title: Nome do projeto
+authors:
+  - family-names: Sobrenome
+    given-names: Nome
+    affiliation: LARA - Universidade de Brasília
+version: 0.1.0
+date-released: 2026-12-03
+license: MIT
