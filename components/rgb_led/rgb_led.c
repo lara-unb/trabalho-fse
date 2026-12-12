@@ -1,3 +1,15 @@
+/**
+ * @file rgb_led.c
+ * @brief Controle de um LED RGB por PWM (LEDC) no ESP-IDF, com modos de animação.
+ *
+ * Usa três canais LEDC (vermelho, verde e azul) no grupo de alta velocidade, timer 0,
+ * resolução de 8 bits e frequência de 5 kHz. Uma task FreeRTOS, a cerca de 50 Hz, lê uma
+ * fila de modos e produz a animação correspondente: modos persistentes (desligado, ocioso,
+ * giroflex) e modos transitórios por tempo (dano e tiro), que retornam ao modo persistente
+ * ao terminar. O brilho global é aplicado a todos os canais, e a lógica é invertida se
+ * RGB_LED_COMMON_ANODE estiver definido.
+ */
+
 #include "rgb_led.h"
 
 #include "driver/ledc.h"
@@ -44,6 +56,15 @@ static QueueHandle_t s_mode_queue = NULL;
 // =============================================================================
 // Escrita de baixo nivel (aplica brilho e tipo de LED)
 // =============================================================================
+/**
+ * @brief Converte um valor de cor (0 a 255) em duty de PWM, aplicando o brilho global.
+ *
+ * O resultado é value * brilho / 255. Se RGB_LED_COMMON_ANODE estiver definido, o duty é
+ * invertido (LEDC_DUTY_MAX - valor), porque o LED acende com nível baixo.
+ *
+ * @param value Componente de cor, de 0 a 255.
+ * @return Duty de PWM, de 0 a LEDC_DUTY_MAX.
+ */
 static inline uint32_t apply_duty(uint8_t value)
 {
     uint32_t v = ((uint32_t)value * s_brightness) / 255;
@@ -53,12 +74,23 @@ static inline uint32_t apply_duty(uint8_t value)
     return v;
 }
 
+/**
+ * @brief Define e aplica o duty de um canal LEDC.
+ *
+ * @param ch    Canal LEDC (CH_R, CH_G ou CH_B).
+ * @param value Componente de cor, de 0 a 255, antes do brilho.
+ */
 static void write_ch(ledc_channel_t ch, uint8_t value)
 {
     ledc_set_duty(LEDC_MODE, ch, apply_duty(value));
     ledc_update_duty(LEDC_MODE, ch);
 }
 
+/**
+ * @brief Aplica uma cor ao LED RGB, com o brilho global.
+ *
+ * @param color Cor a exibir, com componentes vermelho, verde e azul de 0 a 255.
+ */
 void rgb_led_set(rgb_color_t color)
 {
     write_ch(CH_R, color.r);
@@ -66,12 +98,30 @@ void rgb_led_set(rgb_color_t color)
     write_ch(CH_B, color.b);
 }
 
+/**
+ * @brief Apaga o LED RGB.
+ */
 void rgb_led_clear(void)            { rgb_led_set(RGB_OFF); }
+
+/**
+ * @brief Define o brilho global, aplicado a todas as cores a partir da próxima escrita.
+ *
+ * @param b Brilho de 0 (apagado) a 255 (máximo).
+ */
 void rgb_led_set_brightness(uint8_t b) { s_brightness = b; }
 
 // =============================================================================
 // Animacao
 // =============================================================================
+/**
+ * @brief Gera uma onda triangular de 0 a 255 e de volta a 0, por período.
+ *
+ * Sobe linearmente na primeira metade do período e desce na segunda.
+ *
+ * @param phase  Contador de passos (tick da animação).
+ * @param period Número de passos de um ciclo completo.
+ * @return Valor de 0 a 255.
+ */
 static uint8_t triangle(uint32_t phase, uint32_t period)
 {
     uint32_t half = period / 2;
@@ -80,6 +130,20 @@ static uint8_t triangle(uint32_t phase, uint32_t period)
     return (uint8_t)((v * 255) / half);
 }
 
+/**
+ * @brief Task FreeRTOS que processa a fila de modos e produz a animação a cada 20 ms.
+ *
+ * Ao receber um modo, DAMAGE (1500 ms) e SHOOT (250 ms) viram o modo ativo por tempo
+ * determinado; os demais viram o modo persistente e cancelam qualquer transitório. Quando
+ * o transitório expira, volta o modo persistente. Cada modo gera a cor do quadro atual:
+ *  - OFF: apagado;
+ *  - IDLE: verde em respiração, com período de 2 s;
+ *  - POLICE: alterna azul e vermelho a cada 200 ms;
+ *  - DAMAGE: pisca vermelho a cada 100 ms;
+ *  - SHOOT: flash branco nos primeiros 100 ms, depois azul.
+ *
+ * @param arg Não utilizado.
+ */
 static void rgb_led_task(void *arg)
 {
     const TickType_t tick = pdMS_TO_TICKS(20);  // ~50 Hz
@@ -149,6 +213,18 @@ static void rgb_led_task(void *arg)
 // =============================================================================
 // Inicializacao
 // =============================================================================
+/**
+ * @brief Inicializa o PWM, o LED RGB e a task de animação.
+ *
+ * Configura o timer LEDC 0 (5 kHz, 8 bits, clock automático) e os três canais nos pinos
+ * RGB_GPIO_R, RGB_GPIO_G e RGB_GPIO_B, com duty zero. Apaga o LED, cria a fila de modos
+ * (8 posições) e inicia a task "rgb_led" (prioridade 4, pilha de 3072). Deve ser chamada
+ * antes das outras funções deste módulo que dependem da fila.
+ *
+ * @return ESP_OK em sucesso; ESP_ERR_NO_MEM se a fila não puder ser criada; ESP_FAIL se a
+ *         task não puder ser criada. Falhas de ledc_timer_config e ledc_channel_config
+ *         abortam via ESP_ERROR_CHECK.
+ */
 esp_err_t rgb_led_init(void)
 {
     ledc_timer_config_t tcfg = {
@@ -191,6 +267,14 @@ esp_err_t rgb_led_init(void)
     return ESP_OK;
 }
 
+/**
+ * @brief Envia um modo de animação para a task do LED.
+ *
+ * Não faz nada se rgb_led_init() ainda não tiver criado a fila. Se a fila estiver cheia
+ * (8 posições), o modo é descartado sem aviso.
+ *
+ * @param mode Modo a aplicar: persistente (OFF, IDLE, POLICE) ou transitório (DAMAGE, SHOOT).
+ */
 void rgb_led_set_mode(led_mode_t mode)
 {
     if (s_mode_queue != NULL) {
