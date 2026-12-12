@@ -1,3 +1,14 @@
+/**
+ * @file main.c
+ * @brief Integração dos módulos da viatura ESP32 (inspirada no RoboMaster S1) e ponto de entrada do firmware.
+ *
+ * Inicializa motores, LED RGB, buzzer, laser, ultrassom, sensor de choque, OLED e servidor
+ * web, e conecta os callbacks entre eles. O estado de jogo (vida, acertos, modo debug, rota
+ * automática e tempos de cada evento) fica em uma estrutura protegida por mutex. A função
+ * app_main() roda um laço a cada 100 ms que revive o robô, aplica a rota automática, escolhe
+ * o rótulo de estado e a expressão do OLED, atualiza o status e publica a telemetria da web.
+ */
+
 // =============================================================================
 // Viatura ESP32 (inspirada no RoboMaster S1) - integracao de todos os modulos.
 //
@@ -80,12 +91,25 @@ static struct
 // =============================================================================
 
 // Inicio de cada disparo do laser -> flash do LED.
+/**
+ * @brief Callback de início de disparo do laser: aciona o flash de tiro no LED RGB.
+ *
+ * Executado na task do módulo laser, logo após o feixe ser ligado.
+ */
 static void on_laser_fire(void)
 {
     rgb_led_set_mode(LED_MODE_SHOOT);
 }
 
 // Obstaculo detectado pelo ultrassom -> emite um bipe de aviso.
+/**
+ * @brief Callback de obstáculo do ultrassom: registra a colisão e emite um bipe de aviso.
+ *
+ * Se o robô estiver vivo, grava o instante em last_collision e aciona a buzina por 300 ms.
+ * Não aplica dano nem freia: a evasão não é disparada aqui.
+ *
+ * @param cm Distância filtrada, em centímetros, no momento da detecção. Não é usada.
+ */
 static void on_obstacle(float cm)
 {
     TickType_t now = xTaskGetTickCount();
@@ -109,6 +133,14 @@ static void on_obstacle(float cm)
 // Aplica dano (usado tanto por colisao fisica quanto por uma futura fonte de
 // acerto de laser). Ao chegar em MAX_HITS, "destroi" o robo. Tambem marca
 // last_hit, que e o que faz a boca do OLED ficar triste.
+/**
+ * @brief Aplica um acerto ao robô: conta o dano, marca o instante e pode destruí-lo.
+ *
+ * Se o robô estiver vivo e fora do modo debug, incrementa hits e grava last_hit. Ao atingir
+ * MAX_HITS, marca o robô como destruído, define dead_until = agora + REVIVE_MS e para os
+ * motores. No modo debug, não há dano: só dispara o flash de tiro. Fora do debug, dispara
+ * o flash de dano no LED.
+ */
 static void apply_damage(void)
 {
     TickType_t now = xTaskGetTickCount();
@@ -146,6 +178,14 @@ static void apply_damage(void)
 }
 
 // Colisao detectada pelo sensor de choque -> tira vida, flash de dano e apito longo.
+/**
+ * @brief Callback do sensor de choque: registra a colisão, buzina por 1 s e aplica dano.
+ *
+ * Se o robô estiver vivo, grava last_collision, aciona a buzina por 1000 ms e chama
+ * apply_damage().
+ *
+ * @param sensor Índice do sensor que detectou o choque. Não é usado.
+ */
 static void on_shock(int sensor)
 {
     TickType_t now = xTaskGetTickCount();
@@ -170,12 +210,31 @@ static void on_shock(int sensor)
 // Pronto para uso, mas sem fonte ligada (o LDR foi removido): chame on_hit()
 // de uma nova fonte de acerto quando quiser reativar a batalha.
 // (unused): evita warning enquanto nao ha chamador.
+/**
+ * @brief Acerto vindo de uma fonte de laser do oponente. Hoje não tem chamador.
+ *
+ * Só repassa a apply_damage(). Fica pronto para ser ligado a uma nova fonte de acerto.
+ */
 static void __attribute__((unused)) on_hit(void)
 {
     apply_damage();
 }
 
 // Comando vindo da interface web (executa na task do servidor HTTP).
+/**
+ * @brief Trata um comando recebido da interface web (executado na task do servidor HTTP).
+ *
+ * Comandos de movimento (frente, ré, esquerda, direita e parar) são ignorados se o robô
+ * estiver destruído ou na rota automática. Caso contrário, renovam manual_until por
+ * MANUAL_TIMEOUT_MS e acionam os motores. Os demais comandos:
+ *  - WEB_CMD_SHOOT: dispara o laser se estiver vivo e grava last_shot;
+ *  - WEB_CMD_HORN: buzina por 400 ms;
+ *  - WEB_CMD_DEBUG_ON / DEBUG_OFF: liga e desliga a invencibilidade (ligar revive e zera os
+ *    acertos);
+ *  - WEB_CMD_AUTO_ON / AUTO_OFF: liga e desliga a rota automática (desligar para os motores).
+ *
+ * @param c Comando recebido da interface web.
+ */
 static void on_web_cmd(web_cmd_t c)
 {
     TickType_t now = xTaskGetTickCount();
@@ -268,6 +327,13 @@ static void on_web_cmd(web_cmd_t c)
 // =============================================================================
 // Inicializacao
 // =============================================================================
+/**
+ * @brief Inicializa todos os módulos e conecta os callbacks entre eles.
+ *
+ * Ordem: motores, LED RGB, buzzer, laser, ultrassom, sensor de choque, OLED e servidor web.
+ * Qualquer falha aborta via ESP_ERROR_CHECK. Depois registra os callbacks de disparo do
+ * laser, obstáculo, choque e comando web, e fixa o limiar do ultrassom em 20 cm.
+ */
 static void init_all(void)
 {
     ESP_ERROR_CHECK(motors_init());
@@ -290,6 +356,23 @@ static void init_all(void)
 // =============================================================================
 // app_main = task supervisora (decisoes de alto nivel + telemetria)
 // =============================================================================
+/**
+ * @brief Ponto de entrada do firmware: cria o mutex, inicializa os módulos e roda o laço principal.
+ *
+ * A cada 100 ms, sob o mutex, copia o estado de jogo e então:
+ *  - revive o robô quando now >= dead_until (zera acertos);
+ *  - para os motores se o robô estiver destruído;
+ *  - na rota automática, enfileira o próximo trecho (lado reto ou giro de 90°) quando os
+ *    motores estão livres; ao sair da rota, para os motores;
+ *  - atualiza o LED de fundo (giroflex se vivo, apagado se não);
+ *  - escolhe o rótulo de estado (DESTRUIDO, DANO, ATIRANDO, EVITANDO, ROTA AUTO, DEBUG,
+ *    MANUAL ou LIVRE) e a expressão do OLED (triste, feliz ou neutra);
+ *  - monta as quatro linhas de status (distância, vida, colisões e siglas A/D/M) e as envia
+ *    ao OLED;
+ *  - publica a telemetria no servidor web.
+ *
+ * Nunca retorna.
+ */
 void app_main(void)
 {
     g_lock = xSemaphoreCreateMutex();
