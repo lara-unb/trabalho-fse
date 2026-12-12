@@ -1,3 +1,14 @@
+/**
+ * @file shock.c
+ * @brief Detecção de colisão por sensores de choque (interrupção GPIO) no ESP-IDF.
+ *
+ * Cada sensor gera uma interrupção na borda configurada (SHOCK_ACTIVE_LOW define se é
+ * descida ou subida). A ISR aplica um debounce por tempo, por sensor, e envia o índice do
+ * sensor para uma fila. Uma task FreeRTOS retira o evento da fila, incrementa o contador,
+ * marca o estado de colisão, registra o log e chama o callback do usuário fora do contexto
+ * de interrupção.
+ */
+
 #include "shock.h"
 
 #include "driver/gpio.h"
@@ -29,6 +40,15 @@ static shock_cb_t  s_cb      = NULL;
 // =============================================================================
 // ISR: aplica o debounce por tempo e so notifica disparos validos.
 // =============================================================================
+/**
+ * @brief Rotina de interrupção de um sensor de choque, com debounce por tempo.
+ *
+ * Lê o instante atual em microssegundos. Se a última aceitação deste sensor foi há menos
+ * de s_debounce_us, descarta a interrupção como repique. Caso contrário, registra o
+ * instante e envia o índice do sensor para s_evt_q. Não bloqueia.
+ *
+ * @param arg Índice do sensor, passado como ponteiro (void *) em gpio_isr_handler_add().
+ */
 static void IRAM_ATTR shock_isr(void *arg)
 {
     int idx = (int)arg;
@@ -49,6 +69,15 @@ static void IRAM_ATTR shock_isr(void *arg)
 // =============================================================================
 // Task: trata a colisao fora do contexto de interrupcao.
 // =============================================================================
+/**
+ * @brief Task FreeRTOS que trata cada colisão aceita pela ISR.
+ *
+ * Aguarda indefinidamente um índice na fila. Para cada evento, sob o mutex, incrementa o
+ * contador, marca o estado de colisão e copia o callback. Fora do mutex, registra o log de
+ * aviso e chama o callback com o índice do sensor. A task tem prioridade 7 e pilha de 2560.
+ *
+ * @param arg Não utilizado.
+ */
 static void shock_task(void *arg)
 {
     uint32_t idx;
@@ -75,6 +104,20 @@ static void shock_task(void *arg)
 // =============================================================================
 // API publica
 // =============================================================================
+/**
+ * @brief Inicializa os sensores de choque, a fila de eventos e a task de tratamento.
+ *
+ * Configura os pinos de SHOCK_SENSOR_GPIOS como entrada, sem pull-up ou pull-down, com
+ * interrupção na borda definida por SHOCK_ACTIVE_LOW. Cria o mutex e a fila (8 posições),
+ * instala o serviço de ISR do GPIO (aceitando ESP_ERR_INVALID_STATE, caso já tenha sido
+ * instalado), registra a ISR de cada sensor e inicia a task "shock" (prioridade 7, pilha de
+ * 2560). Deve ser chamada uma vez, antes das outras funções deste módulo.
+ *
+ * @return ESP_OK em sucesso; o erro de gpio_install_isr_service, se for diferente de
+ *         ESP_ERR_INVALID_STATE; ESP_ERR_NO_MEM se o mutex ou a fila não puderem ser criados;
+ *         ESP_FAIL se a task não puder ser criada. Falhas de gpio_config e de
+ *         gpio_isr_handler_add abortam via ESP_ERROR_CHECK.
+ */
 esp_err_t shock_init(void)
 {
     uint64_t mask = 0;
@@ -120,6 +163,13 @@ esp_err_t shock_init(void)
     return ESP_OK;
 }
 
+/**
+ * @brief Registra a função chamada a cada colisão aceita.
+ *
+ * O callback roda na task "shock", fora do mutex e fora da ISR. Passe NULL para removê-lo.
+ *
+ * @param cb Função do tipo shock_cb_t, que recebe o índice do sensor acionado, ou NULL.
+ */
 void shock_set_callback(shock_cb_t cb)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -127,11 +177,24 @@ void shock_set_callback(shock_cb_t cb)
     xSemaphoreGive(s_lock);
 }
 
+/**
+ * @brief Define a janela de debounce por sensor.
+ *
+ * Interrupções de um mesmo sensor dentro da janela são descartadas. Vale a partir da
+ * próxima interrupção.
+ *
+ * @param ms Janela de debounce, em milissegundos.
+ */
 void shock_set_debounce(uint32_t ms)
 {
     s_debounce_us = ms * 1000;  // leitura/escrita de 32 bits e atomica no ESP32
 }
 
+/**
+ * @brief Informa se houve colisão desde a última chamada a shock_clear().
+ *
+ * @return true se alguma colisão foi registrada e ainda não foi limpa; false caso contrário.
+ */
 bool shock_triggered(void)
 {
     bool t;
@@ -141,6 +204,9 @@ bool shock_triggered(void)
     return t;
 }
 
+/**
+ * @brief Limpa o estado de colisão (latch) sem zerar o contador total.
+ */
 void shock_clear(void)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -148,6 +214,11 @@ void shock_clear(void)
     xSemaphoreGive(s_lock);
 }
 
+/**
+ * @brief Retorna o número total de colisões aceitas desde a inicialização.
+ *
+ * @return Contador de colisões, que não é zerado por shock_clear().
+ */
 uint32_t shock_count(void)
 {
     uint32_t c;
