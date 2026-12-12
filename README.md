@@ -1,32 +1,21 @@
-# Nome do projeto
+# trabalho-fse
 
-Em duas ou três frases: o que este projeto faz, para quê e para quem. Exemplo: "Lê os dados de um sensor IMU YostLab
-3-Space pela USB e publica a orientação em um tópico ROS 2, para uso no controle do triciclo do Projeto EMA."
-
-![Troque por uma foto ou GIF do projeto funcionando, guardado em docs/midia/](docs/midia/exemplo.png)
+Este repositório foi criado a partir do modelo de projeto do LARA (UnB) e ainda não tem o trabalho próprio. O código atual, em `src/principal.py`, lê um arquivo de configuração YAML com `porta`, `taxa_hz` e `topico` e imprime o que faria com eles. [PREENCHER]: o que o projeto faz de fato, para quê e com qual equipamento.
 
 | | |
 |---|---|
-| **Contexto no LARA** | projeto, linha de pesquisa ou disciplina a que pertence |
-| **Responsável** | nome e contato de quem responde pelo repositório |
-| **Situação** | ativo · concluído · arquivado |
-| **Trabalho relacionado** | TCC, dissertação, tese ou artigo (link) |
-
-## Como começar
-
-| Passo | Para quê | Onde |
-|---|---|---|
-| 1. Ver funcionando | entender o que o projeto faz antes de instalar | [Demonstração](#demonstração) |
-| 2. Rodar | instalar e executar do zero | [Como instalar](#como-instalar) e [Como rodar](#como-rodar) |
-| 3. Modificar | saber onde mexer e como enviar a mudança | [Estrutura](#estrutura) e [Como contribuir](#como-contribuir) |
+| **Contexto no LARA** | [PREENCHER] |
+| **Responsável** | [PREENCHER] |
+| **Situação** | [PREENCHER] (ativo · concluído · arquivado) |
+| **Trabalho relacionado** | [PREENCHER] |
 
 ## Como instalar
 
-Do zero, em um computador limpo:
+Em um computador limpo:
 
 ```bash
-git clone <endereço do repositório, no botão verde Code>
-cd <nome do repositório>
+git clone https://github.com/lara-unb/trabalho-fse.git
+cd trabalho-fse
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
@@ -34,73 +23,137 @@ pip install -r requirements.txt
 
 No Linux ou macOS, troque a ativação por `source .venv/bin/activate`.
 
+Dependências: `pyyaml>=6.0` (em `requirements.txt`). Para os testes, é preciso também `pytest`, que não está listado em `requirements.txt` [PREENCHER: confirmar se deve ser adicionado].
+
 ## Como rodar
 
 ```bash
 python src/principal.py --config config/config.example.yaml
 ```
 
-O que deve aparecer: descreva a saída esperada.
+Saída esperada, com o arquivo de exemplo:
 
-## Demonstração
+```
+Lendo COM3 a 100 Hz e publicando em /imu/orientacao
+```
 
-Mostre o projeto funcionando: é a prova para quem vai continuar o trabalho e o que faz o repositório servir de
-portfólio. Vale foto da montagem, GIF ou vídeo curto do robô, gráfico de resultado ou a saída real de um comando,
-com a data. Guarde as imagens em `docs/midia/` e vídeos longos no YouTube, com o link aqui.
+Para usar uma configuração própria, copie `config/config.example.yaml` para `config/config.yaml` (arquivo ignorado pelo git) e rode com `--config config/config.yaml`.
 
-![Montagem do sensor no triciclo](docs/midia/exemplo.png)
+Testes, na raiz do repositório:
 
-| O que | Resultado | Como reproduzir |
-|---|---|---|
-| ex.: erro da orientação parado por 10 min | ex.: deriva de 0,8° | `python src/principal.py --teste-deriva` |
+```bash
+python -m pytest
+```
 
 ## Estrutura
 
-| Pasta | O que tem |
+| Caminho | O que tem |
 |---|---|
-| `src/` | código do projeto |
-| `tests/` | testes |
-| `config/` | arquivos de configuração (só exemplos sem valores reais) |
-| `docs/` | documentação extra e registros de decisão (`docs/adr/`) |
+| `src/` | código do projeto (`principal.py`: ponto de entrada) |
+| `tests/` | testes (`test_principal.py`) |
+| `config/` | `config.example.yaml`, arquivo de configuração de exemplo |
+| `docs/` | documentação extra e registros de decisão (`docs/adr/`, com modelo em `0000-modelo.md`) |
+| `docs/midia/` | imagens do projeto (`exemplo.png` é um marcador do modelo) |
+| `.github/workflows/` | automações do GitHub: `qualidade.yml` e `scorecard.yml` |
+| `CHANGELOG.md` | registro de mudanças |
+| `CITATION.cff` | dados para citar o repositório |
+| `LICENSE` | licença do projeto [PREENCHER: confirmar o tipo] |
 
-## Hardware e interfaces
-
-Equipamentos, conexões, pinagem, portas e tópicos ROS que o projeto usa. Exemplo:
+## Hardware
 
 | Item | Detalhe |
 |---|---|
-| Sensor | IMU YostLab 3-Space, USB |
-| Porta | `COM3` no Windows, `/dev/ttyACM0` no Linux |
-| Tópico publicado | `/imu/orientacao` (`sensor_msgs/Imu`, 100 Hz) |
+| Equipamento | [PREENCHER] |
+| Conexão | [PREENCHER] |
+| Porta (configuração de exemplo) | `COM3` |
+| Taxa (configuração de exemplo) | 100 Hz |
+| Tópico (configuração de exemplo) | `/imu/orientacao` |
 
-## Ambiente testado
+Os valores da configuração de exemplo são só um exemplo. [PREENCHER]: confirmar o equipamento real e os valores usados.
 
-Onde o projeto funcionou pela última vez. Atualize sempre que testar de novo: é o que permite rodar o projeto daqui
-a alguns anos, mesmo depois que essas versões perderem o suporte.
+## Arquivos principais
 
-| Item | Versão |
-|---|---|
-| Sistema operacional | Ubuntu 24.04 |
-| Python | 3.12 |
-| ROS | ROS 2 Jazzy (ou "não usa") |
-| Placa e firmware | ex.: ESP32 com PlatformIO `espressif32@6.9.0` (ou "não usa") |
-| Último teste | dd/mm/aaaa, por quem |
+=== src/principal.py
+```python
+"""Ponto de entrada do projeto.
 
-Se o projeto usa uma versão sem suporte (ROS 1, Python 2), escreva **por quê**, por exemplo: "ROS 1 Noetic: o driver
-do sensor só existe para ROS 1". É permitido, mas precisa estar escrito. Veja o
-[`exemplo-ros1`](https://github.com/Lara-UnB-Staging/exemplo-ros1).
+Lê o arquivo de configuração e mostra o que o programa vai fazer. Troque o conteúdo
+de ``main`` pelo trabalho do seu projeto e mantenha uma docstring como esta no topo
+de cada arquivo, dizendo em uma ou duas frases para que ele serve.
 
-## Como contribuir
+Exemplo de uso::
 
-Siga o [guia de contribuição do LARA](https://github.com/lara-unb/.github/blob/main/CONTRIBUTING.md). Antes de
-juntar na `main`, confira o [checklist](https://github.com/lara-unb/.github/blob/main/CHECKLIST.md).
+    python -m src.principal --config config/config.yaml
+"""
 
-## Como citar
+import argparse
+from pathlib import Path
 
-Use o botão **Cite this repository** (arquivo `CITATION.cff`). Para ter um DOI, ligue o repositório ao
-[Zenodo](https://docs.github.com/en/repositories/archiving-a-github-repository/referencing-and-citing-content): cada
-*release* vira uma versão arquivada e citável, que continua existindo mesmo se o repositório mudar de lugar.
+import yaml
 
-## Licença
 
-[MIT](LICENSE).
+def carregar(caminho):
+    """Lê um arquivo de configuração YAML.
+
+    Args:
+        caminho: Caminho do arquivo, por exemplo ``config/config.yaml``.
+
+    Returns:
+        Dicionário com as chaves do arquivo (``porta``, ``taxa_hz``, ``topico``...).
+
+    Raises:
+        FileNotFoundError: Se o arquivo não existir. Copie ``config.example.yaml``
+            para ``config.yaml`` antes de rodar.
+    """
+    with Path(caminho).open(encoding="utf-8") as arquivo:
+        # safe_load em vez de load: não executa código que esteja escrito no YAML.
+        return yaml.safe_load(arquivo)
+
+
+def main():
+    """Lê os argumentos da linha de comando, carrega a configuração e inicia o programa."""
+    parser = argparse.ArgumentParser(description="Exemplo de ponto de entrada do projeto.")
+    parser.add_argument("--config", default="config/config.example.yaml",
+                        help="arquivo de configuração (padrão: o de exemplo)")
+    args = parser.parse_args()
+    config = carregar(args.config)
+    print(f"Lendo {config['porta']} a {config['taxa_hz']} Hz e publicando em {config['topico']}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+=== config/config.example.yaml
+```yaml
+porta: COM3
+taxa_hz: 100
+topico: /imu/orientacao
+```
+
+=== tests/test_principal.py
+```python
+"""Testes do ponto de entrada (``src/principal.py``).
+
+Rode com ``python -m pytest`` na raiz do repositório.
+"""
+
+from pathlib import Path
+
+from src.principal import carregar
+
+
+def test_carrega_exemplo():
+    """O arquivo de exemplo precisa abrir e trazer a taxa de amostragem esperada."""
+    config = carregar(Path(__file__).parent.parent / "config" / "config.example.yaml")
+    assert config["taxa_hz"] == 100
+```
+
+=== requirements.txt
+```text
+pyyaml>=6.0
+```
+
+## Responsável e licença
+
+[PREENCHER]: quem responde pelo repositório e o contato.
