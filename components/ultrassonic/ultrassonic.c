@@ -1,3 +1,14 @@
+/**
+ * @file ultrassonic.c
+ * @brief Medição de distância com sensor ultrassônico HC-SR04 no ESP-IDF, com detecção de obstáculo.
+ *
+ * Uma task FreeRTOS dispara um pulso no pino TRIG a cada período configurável e espera pela
+ * largura do pulso no pino ECHO. Essa largura é medida pela ISR nas duas bordas do ECHO e
+ * entregue à task por notificação. A distância passa por um filtro de mediana de 3 amostras
+ * e por um limiar de obstáculo, e o callback é chamado apenas na transição de livre para
+ * obstáculo.
+ */
+
 #include "ultrassonic.h"
 
 #include "driver/gpio.h"
@@ -42,6 +53,15 @@ static int   s_buf_idx   = 0;
 static volatile int64_t s_echo_start = 0;
 static TaskHandle_t      s_task       = NULL;
 
+/**
+ * @brief Rotina de interrupção do pino ECHO, que mede a largura do pulso de eco.
+ *
+ * Na borda de subida, guarda o instante atual em s_echo_start. Na borda de descida, calcula
+ * a largura em microssegundos e a envia à task "ultrasonic" como valor de notificação,
+ * sobrescrevendo qualquer valor pendente. Se a task ainda não existir, não faz nada.
+ *
+ * @param arg Não utilizado (NULL em gpio_isr_handler_add()).
+ */
 static void IRAM_ATTR echo_isr(void *arg)
 {
     int64_t now = esp_timer_get_time();
@@ -60,6 +80,14 @@ static void IRAM_ATTR echo_isr(void *arg)
 // =============================================================================
 // Filtro
 // =============================================================================
+/**
+ * @brief Retorna a mediana de três valores.
+ *
+ * @param a Primeiro valor.
+ * @param b Segundo valor.
+ * @param c Terceiro valor.
+ * @return O valor do meio, em ordem crescente.
+ */
 static float median3(float a, float b, float c)
 {
     if ((a >= b && a <= c) || (a <= b && a >= c)) return a;
@@ -70,6 +98,22 @@ static float median3(float a, float b, float c)
 // =============================================================================
 // Task de medicao
 // =============================================================================
+/**
+ * @brief Task FreeRTOS que executa o ciclo de medição, o filtro e a detecção de obstáculo.
+ *
+ * Em cada ciclo:
+ *  - limpa notificações antigas e gera o pulso de TRIG (10 µs em alto);
+ *  - espera até ECHO_TIMEOUT_MS pela largura do eco, convertendo para centímetros
+ *    (largura / 58) e aceitando só valores entre DIST_MIN_CM e DIST_MAX_CM;
+ *  - se houver leitura válida, adiciona ao filtro de mediana de 3 amostras;
+ *  - sob o mutex, atualiza a distância e o estado de obstáculo (distância <= limiar);
+ *  - fora do mutex, chama o callback se houve transição de livre para obstáculo;
+ *  - aguarda o período configurado.
+ *
+ * Leitura inválida ou timeout mantém a última distância válida.
+ *
+ * @param arg Não utilizado.
+ */
 static void ultrasonic_task(void *arg)
 {
     s_task = xTaskGetCurrentTaskHandle();
@@ -139,6 +183,19 @@ static void ultrasonic_task(void *arg)
 // =============================================================================
 // API publica
 // =============================================================================
+/**
+ * @brief Inicializa o HC-SR04 e inicia a task de medição.
+ *
+ * Configura TRIG como saída em nível baixo e ECHO como entrada com interrupção nas duas
+ * bordas. Cria o mutex, instala o serviço de ISR do GPIO (aceitando ESP_ERR_INVALID_STATE,
+ * caso já tenha sido instalado) e registra a ISR do ECHO. Inicia a task "ultrasonic"
+ * (prioridade 5, pilha de 3072). Deve ser chamada antes das outras funções deste módulo.
+ *
+ * @return ESP_OK em sucesso; ESP_ERR_NO_MEM se o mutex não puder ser criado; o erro de
+ *         gpio_install_isr_service, se for diferente de ESP_ERR_INVALID_STATE; ESP_FAIL se a
+ *         task não puder ser criada. Falhas de gpio_config e de gpio_isr_handler_add abortam
+ *         via ESP_ERROR_CHECK.
+ */
 esp_err_t ultrasonic_init(void)
 {
     // TRIG como saida.
@@ -188,6 +245,11 @@ esp_err_t ultrasonic_init(void)
     return ESP_OK;
 }
 
+/**
+ * @brief Retorna a última distância válida medida, em centímetros.
+ *
+ * @return Distância em cm, ou ULTRASONIC_NO_READING se ainda não houve nenhuma leitura válida.
+ */
 float ultrasonic_get_distance_cm(void)
 {
     float d;
@@ -197,6 +259,11 @@ float ultrasonic_get_distance_cm(void)
     return d;
 }
 
+/**
+ * @brief Informa se há obstáculo dentro do limiar na última medição.
+ *
+ * @return true se a distância filtrada é menor ou igual ao limiar; false caso contrário.
+ */
 bool ultrasonic_obstacle_detected(void)
 {
     bool o;
@@ -206,6 +273,11 @@ bool ultrasonic_obstacle_detected(void)
     return o;
 }
 
+/**
+ * @brief Define a distância limite para considerar que há obstáculo.
+ *
+ * @param cm Limiar em centímetros. Vale a partir da próxima medição.
+ */
 void ultrasonic_set_threshold(float cm)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -213,6 +285,13 @@ void ultrasonic_set_threshold(float cm)
     xSemaphoreGive(s_lock);
 }
 
+/**
+ * @brief Define o intervalo entre medições.
+ *
+ * Valores menores que 60 ms são elevados para 60 ms, para dar tempo ao eco de cada ciclo.
+ *
+ * @param ms Intervalo entre medições, em milissegundos.
+ */
 void ultrasonic_set_period(uint32_t ms)
 {
     if (ms < 60) ms = 60;  // protege o tempo minimo entre medicoes
@@ -221,6 +300,14 @@ void ultrasonic_set_period(uint32_t ms)
     xSemaphoreGive(s_lock);
 }
 
+/**
+ * @brief Registra a função chamada quando um obstáculo aparece (transição de livre para obstáculo).
+ *
+ * O callback recebe a distância filtrada no momento da detecção e roda na task
+ * "ultrasonic", fora do mutex. Passe NULL para removê-lo.
+ *
+ * @param cb Função do tipo ultrasonic_obstacle_cb_t, ou NULL.
+ */
 void ultrasonic_set_obstacle_callback(ultrasonic_obstacle_cb_t cb)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
