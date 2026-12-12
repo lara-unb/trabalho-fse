@@ -1,3 +1,13 @@
+/**
+ * @file laser.c
+ * @brief Controle de um módulo laser por GPIO no ESP-IDF, com disparo pulsado e modo contínuo.
+ *
+ * Mantém um estado compartilhado protegido por mutex e uma task FreeRTOS que, a cada
+ * LASER_TICK_MS, executa a máquina de estados: liga o feixe em modo contínuo, inicia um
+ * pulso quando há pedido pendente, encerra o pulso ao fim do tempo e garante o desligamento
+ * fora de disparo. Um cooldown impede novos disparos logo após o anterior.
+ */
+
 #include "laser.h"
 
 #include "driver/gpio.h"
@@ -34,6 +44,13 @@ static uint32_t   s_cooldown_ms = 800;
 static laser_fire_cb_t s_on_fire_cb = NULL;
 
 // --- Controle do hardware ----------------------------------------------------
+/**
+ * @brief Escreve o nível do GPIO do laser e registra o estado atual.
+ *
+ * Não adquire o mutex: quem chama deve estar com s_lock tomado, ou ser a própria task.
+ *
+ * @param on true para ligar o feixe; false para desligá-lo.
+ */
 static void laser_write(bool on)
 {
     gpio_set_level(LASER_GPIO, on ? 1 : 0);
@@ -43,6 +60,18 @@ static void laser_write(bool on)
 // =============================================================================
 // Task de controle
 // =============================================================================
+/**
+ * @brief Task FreeRTOS que executa a máquina de estados do laser.
+ *
+ * Laço infinito. A cada LASER_TICK_MS, sob o mutex:
+ *  - em modo contínuo, mantém o feixe ligado e descarta pedidos de pulso;
+ *  - fora do modo contínuo, inicia um pulso se houver pedido pendente, encerra o pulso
+ *    quando s_fire_until é atingido e desliga o feixe se não houver disparo em curso.
+ *
+ * A função de callback de disparo, se houver, é chamada fora do mutex.
+ *
+ * @param arg Não utilizado.
+ */
 static void laser_task(void *arg)
 {
     const TickType_t tick = pdMS_TO_TICKS(LASER_TICK_MS);
@@ -95,6 +124,17 @@ static void laser_task(void *arg)
 // =============================================================================
 // API publica
 // =============================================================================
+/**
+ * @brief Inicializa o módulo laser.
+ *
+ * Configura LASER_GPIO como saída, deixa o feixe apagado, cria o mutex que protege o
+ * estado e inicia a task "laser" (prioridade 4, pilha de 2560). Deve ser chamada antes
+ * de qualquer outra função deste módulo.
+ *
+ * @return ESP_OK em sucesso; o erro de gpio_config se a configuração do pino falhar;
+ *         ESP_ERR_NO_MEM se o mutex não puder ser criado; ESP_FAIL se a task não puder
+ *         ser criada.
+ */
 esp_err_t laser_init(void)
 {
     gpio_config_t io = {
@@ -128,6 +168,15 @@ esp_err_t laser_init(void)
     return ESP_OK;
 }
 
+/**
+ * @brief Liga ou desliga o modo contínuo do laser.
+ *
+ * No modo contínuo o feixe fica sempre ligado e os pedidos de disparo pulsado são
+ * ignorados por laser_fire(). Ao desligar o modo, a máquina de estados volta a controlar
+ * o feixe pelos pulsos.
+ *
+ * @param enable true para ativar o modo contínuo; false para voltar ao modo pulsado.
+ */
 void laser_set_continuous(bool enable)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -135,6 +184,16 @@ void laser_set_continuous(bool enable)
     xSemaphoreGive(s_lock);
 }
 
+/**
+ * @brief Solicita um disparo pulsado.
+ *
+ * O pedido é aceito somente se o modo contínuo estiver desligado, não houver pulso em
+ * curso nem pedido pendente, e o cooldown anterior já tiver terminado. Ao aceitar, o
+ * cooldown começa a contar a partir deste momento. O pulso é iniciado pela task na
+ * próxima iteração.
+ *
+ * @return true se o pedido foi aceito; false se foi recusado.
+ */
 bool laser_fire(void)
 {
     bool accepted = false;
@@ -149,6 +208,11 @@ bool laser_fire(void)
     return accepted;
 }
 
+/**
+ * @brief Informa se o feixe está ligado no momento.
+ *
+ * @return true se o GPIO do laser está em nível alto; false caso contrário.
+ */
 bool laser_is_on(void)
 {
     bool on;
@@ -158,6 +222,15 @@ bool laser_is_on(void)
     return on;
 }
 
+/**
+ * @brief Define a duração do pulso e o cooldown entre disparos.
+ *
+ * Os novos valores valem a partir do próximo pulso e do próximo cooldown iniciado.
+ *
+ * @param pulse_ms    Duração do pulso, em milissegundos.
+ * @param cooldown_ms Intervalo mínimo entre o aceite de um disparo e o próximo, em
+ *                    milissegundos.
+ */
 void laser_config(uint32_t pulse_ms, uint32_t cooldown_ms)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -166,6 +239,14 @@ void laser_config(uint32_t pulse_ms, uint32_t cooldown_ms)
     xSemaphoreGive(s_lock);
 }
 
+/**
+ * @brief Registra a função chamada ao iniciar cada pulso.
+ *
+ * A função é executada na task do laser, fora do mutex, logo após o feixe ser ligado.
+ * Passe NULL para remover o callback.
+ *
+ * @param cb Ponteiro para a função de callback do tipo laser_fire_cb_t, ou NULL.
+ */
 void laser_set_on_fire_callback(laser_fire_cb_t cb)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
